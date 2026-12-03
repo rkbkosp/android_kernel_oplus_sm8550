@@ -34,6 +34,7 @@
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
 #include <linux/part_stat.h>
+#include <linux/sizes.h>
 
 #include "zram_drv.h"
 
@@ -46,11 +47,9 @@ static const char *default_compressor = CONFIG_ZRAM_DEF_COMP;
 
 /* Module params (documentation at end) */
 static unsigned int num_devices = 1;
-/*
- * Pages that compress to sizes equals or greater than this are stored
- * uncompressed in memory.
- */
-static size_t huge_class_size;
+
+/* Store larger LZ4K blocks raw to reduce 4 KiB swap-in work. */
+#define LZ4K_4K_RAW_THRESHOLD 2730
 
 static const struct block_device_operations zram_devops;
 static const struct block_device_operations zram_wb_devops;
@@ -1173,8 +1172,10 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 		return false;
 	}
 
-	if (!huge_class_size)
-		huge_class_size = zs_huge_class_size(zram->mem_pool);
+	zram->raw_threshold = zs_huge_class_size(zram->mem_pool);
+	if (PAGE_SIZE == SZ_4K && !strcmp(zram->compressor, "lz4k"))
+		zram->raw_threshold = min_t(size_t, zram->raw_threshold,
+					    LZ4K_4K_RAW_THRESHOLD);
 	return true;
 }
 
@@ -1362,7 +1363,7 @@ compress_again:
 		return ret;
 	}
 
-	if (comp_len >= huge_class_size)
+	if (comp_len >= zram->raw_threshold)
 		comp_len = PAGE_SIZE;
 	/*
 	 * handle allocation has 2 paths:
@@ -1758,6 +1759,8 @@ static ssize_t disksize_store(struct device *dev,
 
 	zram->comp = comp;
 	zram->disksize = disksize;
+	pr_info("%s: %s raw storage threshold %zu bytes\n",
+		zram->disk->disk_name, zram->compressor, zram->raw_threshold);
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
 	up_write(&zram->init_lock);
 
